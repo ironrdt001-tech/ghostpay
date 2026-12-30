@@ -1,45 +1,98 @@
 # GhostPay
 
-Mobile-first GhostPay frontend built with React, Vite, TypeScript, and Supabase Auth.
+Receive payments through a public `@handle` link without exposing your legal name, phone number, or bank details.
 
-## Start locally
+Live demo: [ghostpay-orpin.vercel.app](https://ghostpay-orpin.vercel.app)  
+*Note: Guest checkout currently runs in simulated mode (`demo_transactions`). No real money moves.*
 
-1. Copy `.env.example` to `.env.local` and fill in the Supabase project URL and anon key.
-2. Install dependencies with `pnpm install`.
-3. Run `pnpm dev` and open the local URL printed by Vite.
+![GhostPay sign-in screen](assets/screenshots/auth-preview.png)
 
-The client stores `alias_handle` without the `@` prefix; the UI adds `@` when it displays or shares the link. The anon key is safe to expose in the browser only because database access is controlled by the Phase 1 grants and RLS policies. Never add a Supabase service-role key to a `VITE_` environment variable.
+## Why GhostPay
 
-## Payment functions
+Standard UPI links expose a recipient's legal name, linked phone number, or personal UPI ID to anyone who pays them. That makes accepting payments from clients, strangers, or online buyers unnecessarily revealing. GhostPay separates public discovery from private payout identity: payers only interact with a `@handle`, while sensitive account details stay isolated inside PostgreSQL behind Row Level Security and column-level grants.
 
-The public payment page currently uses a Supabase-backed frontend simulation. After amount validation, clicking Pay inserts a constrained `simulated` record into `demo_transactions`, waits two seconds, and routes to `/payment/success`. It does not create or update a real `transactions` row and does not call an Edge Function or payment gateway. The dashboard reads both tables from Supabase and keeps demo totals separate from actual payouts. The success screen identifies the result as simulated; no money moves. Apply `supabase/migrations/20261012000001_demo_transactions.sql` in the Supabase SQL Editor before using this flow. The migration exposes only the public user ID and alias needed for checkout; private banking columns remain unavailable to anonymous roles.
+## Architecture
 
-The dashboard profile editor and live theme preference require `supabase/migrations/20261012000002_profile_editor.sql`. It adds an avatar field and allows authenticated users to read and update only their own private profile row; anonymous visitors can still read public aliases only. The dashboard includes a short rocket animation and synthesized Web Audio chime for demo checkout completion. Theme choice is saved in browser local storage.
+```mermaid
+flowchart LR
+  Client["React 19 + Vite Client"] --> Auth["Supabase Auth & Handle RPC"]
+  Client --> Profiles["public.profiles (public read)"]
+  Client --> Users["public.users (owner-only RLS)"]
+  Client --> Ledger["demo_transactions / transactions (Realtime)"]
+  Client --> KYC["kyc_verifications"]
+  KYC -->|trigger| Users
+  Edge["Supabase Edge Functions (Cashfree source)"] -.->|future live checkout| Users
+```
 
-The Vercel deployment applies a restrictive Content Security Policy and standard browser security headers. The simulated success page offers a printable receipt through the browser's native print-to-PDF flow; it is clearly marked as a demo and does not represent a collected payment.
+### Database Tables
 
-The `create-payment` Edge Function remains as the separate Cashfree integration source for a future production checkout. It creates a `pending_collection` transaction, requires creator KYC, creates a Cashfree Payment Gateway order, and returns its payment session ID. The current frontend does not call it.
+| Table | Visibility | Purpose |
+| :--- | :--- | :--- |
+| `public.profiles` | Public read (`id`, `alias_handle`, `avatar_url`) | Public handle discovery and payment-link lookups |
+| `public.users` | Owner only (`id = auth.uid()`) | Private `real_legal_name`, `real_upi_id`, `wallet_balance`, and `kyc_verified` |
+| `public.demo_transactions` | Public insert (constrained), owner read | Simulated checkout records used by the active frontend demo |
+| `public.transactions` | Restricted by RLS | Production ledger schema for escrow and payout states |
+| `public.kyc_verifications` | Owner only (`user_id = auth.uid()`) | Legal name and PAN verification records synced via trigger |
 
-The `payment-success` function verifies Cashfree's webhook signature against the unmodified request body, validates the order ID, amount, currency, and current transaction status, changes the transaction to `escrowed`, reads the payout destination with the service role, and submits an idempotent UPI transfer to Cashfree Payouts. It only changes the status to `payout_successful` when Cashfree reports `SUCCESS`; `RECEIVED`/pending transfers stay `escrowed` and receive a non-2xx response so Cashfree can retry and the handler can reconcile status. Do not treat API acceptance as final settlement.
+### Routes
 
-Copy `supabase/functions/.env.example` to `supabase/functions/.env` for local Edge Function development. For a hosted project, set the same values as Supabase Function secrets. Keep these credentials server-side. Set `PUBLIC_APP_URL` to the exact frontend origin, `CASHFREE_ENV=sandbox` while using test keys, and switch the API keys and environment together for production. Cashfree Payouts may also require merchant-side API/IP allowlisting to permit calls from the deployed function.
+| Route | Purpose |
+| :--- | :--- |
+| `/login` | Sign in with email or `@handle` |
+| `/signup` | Create an account and reserve a `@handle` |
+| `/onboarding` | Set up public alias and private settlement identity |
+| `/dashboard` | Balance, activity ledger, QR tools, send/withdraw/top-up, and KYC modal |
+| `/:handle` | Public guest payment page (also supports `/pay/:handle` and `/@:handle`) |
+| `/payment/return` | Return handler for checkout redirects |
+| `/payment/success` | Simulated payment receipt with browser print-to-PDF support |
 
-Deploy with the Supabase CLI after linking your project:
+## Implementation Highlights
 
-```sh
+- **Frontend:** React 19, TypeScript 5.8, Vite 7, React Router 7, `lucide-react`, `qrcode.react`, `jsqr`, `html-to-image`, custom CSS design tokens (dark and light themes), hosted on Vercel.
+- **Database-enforced privacy:** The browser ships only the public Supabase anon key. Access boundaries live in `supabase/migrations/`: anonymous visitors can read aliases from `public.profiles`, while `public.users` restricts private banking columns using Row Level Security and explicit column-level `SELECT`/`UPDATE` grants.
+- **Handle authentication and validation:** Handles are stored without the leading `@`. Signup performs a 500ms debounced uniqueness check against `public.profiles`, and login accepts either email or `@handle` (resolved server-side via the `get_email_for_handle` RPC).
+- **Dashboard and verification:** Fetches profile, ledger transactions, and KYC status independently, subscribes to Supabase Realtime `postgres_changes` events for live inserts, groups activity by IST date, and provides client-side QR generation and scanning. Submitting PAN details in the KYC modal upserts into `kyc_verifications` and fires the `sync_user_kyc_status` trigger to update `public.users.kyc_verified`.
+- **Deployment headers:** `vercel.json` sets a restrictive Content Security Policy and standard browser security headers.
+
+## Local Setup
+
+1. Install dependencies:
+
+   ```bash
+   pnpm install
+   ```
+
+2. Copy `.env.example` to `.env.local` and configure your Supabase project values (never put a service-role key in any `VITE_` variable):
+
+   ```env
+   VITE_SUPABASE_URL=https://your-project.supabase.co
+   VITE_SUPABASE_ANON_KEY=your-supabase-anon-key
+   ```
+
+3. Apply the SQL migrations in `supabase/migrations/` in chronological order in your Supabase SQL Editor, starting with `20261011000000_ghostpay_schema.sql`.
+
+4. Run locally or build for production:
+
+   ```bash
+   pnpm dev
+   pnpm build
+   ```
+
+### Optional Edge Functions
+
+The `supabase/functions/` directory contains Cashfree Payment Gateway and Payouts integration source (`create-payment` and `payment-success`). For local development or deployment:
+
+```bash
+cp supabase/functions/.env.example supabase/functions/.env
 supabase functions deploy create-payment
 supabase functions deploy payment-success
 ```
 
-Configure Cashfree Payment Gateway's `PAYMENT_SUCCESS_WEBHOOK` to `https://<project-ref>.supabase.co/functions/v1/payment-success`. Guest checkout also requires an active, KYC-verified creator profile.
+Configure the same keys as Supabase Function secrets, keep all Cashfree and service-role credentials server-side, set `CASHFREE_ENV=sandbox` while testing, and point `PAYMENT_SUCCESS_WEBHOOK` to `https://<project-ref>.supabase.co/functions/v1/payment-success`.
 
-## Routes
+## Scope & Limitations
 
-- `/login` — existing account sign in.
-- `/signup` — Supabase account creation.
-- `/onboarding` — public alias and private payout identity setup.
-- `/dashboard` — shielded link, payout total, and recent transactions.
-- `/:handle` — public guest payment page, including aliases such as `/@god`.
-- `/payment/success` — simulated checkout success page.
-
-The guest payment page reads the public alias and user ID needed to render checkout. The demo insert works without an Edge Function deployment after the demo-table migration has been applied.
+- The active frontend checkout inserts `simulated` records into `demo_transactions` and does not call `create-payment` or move real money.
+- `payment-success` verifies Cashfree webhook signatures against the raw request body, validates order ID/amount/currency, moves transactions to `escrowed`, and only marks `payout_successful` once Cashfree reports `SUCCESS` (leaving `RECEIVED`/pending transfers as `escrowed` for retry reconciliation).
+- Free-tier Supabase projects pause after inactivity; if the live app hangs on the initial loading spinner, restore the project in the Supabase dashboard.
+- Apply `supabase/migrations/20261101000000_kyc_verifications.sql` for persistent KYC records across reloads.
